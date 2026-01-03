@@ -5,6 +5,7 @@ import argparse
 import cv2
 import shutil
 import time
+import torch
 from basicsr.archs.rrdbnet_arch import RRDBNet
 from realesrgan import RealESRGANer
 
@@ -16,6 +17,7 @@ RESOLUTION_MAP = {
     "2k": (2560, 1440),
     "4k": (3840, 2160),
     "5k": (5120, 2880),
+    "8k": (7680, 4320),
 }
 
 def get_input_resolution(input_path):
@@ -82,8 +84,67 @@ def has_audio_stream(video_path):
         return False
 
 
-def initialize_upsampler(scale):
+def _mlx_available():
+    try:
+        import mlx  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def lower_process_priority():
+    """Best-effort lower process priority to reduce impact on system responsiveness."""
+    try:
+        os.nice(10)
+        print("Running in background priority (nice +10).")
+    except Exception as e:
+        print(f"Warning: Failed to lower process priority: {e}")
+
+
+def _maybe_nice(command, background):
+    if not background:
+        return command
+    return ["nice", "-n", "10"] + command
+
+
+def initialize_mlx_upsampler(scale, tile, tile_pad, pre_pad):
+    """Initializes the MLX Real-ESRGAN upsampler."""
+    try:
+        from mlx_upsampler import MlxRealESRGANer
+    except Exception as e:
+        try:
+            from super_resolution_pkg.mlx_upsampler import MlxRealESRGANer
+        except Exception:
+            print(f"Error: MLX backend requested but not available: {e}")
+            return None
+
+    base_model_dir = os.path.join(os.path.dirname(__file__), "models")
+    if scale == 4:
+        model_path = os.path.join(base_model_dir, "RealESRGAN_x4plus.npz")
+    elif scale == 2:
+        model_path = os.path.join(base_model_dir, "RealESRGAN_x2plus.npz")
+    else:
+        print("Error: Invalid scale factor. Please choose 2 or 4.")
+        return None
+
+    if not os.path.exists(model_path):
+        print(f"Error: MLX model not found at {model_path}")
+        return None
+
+    print(f"Initializing MLX Real-ESRGAN model for {scale}x upscaling...")
+    return MlxRealESRGANer(
+        scale=scale,
+        model_path=model_path,
+        tile=tile,
+        tile_pad=tile_pad,
+        pre_pad=pre_pad,
+    )
+
+
+def initialize_upsampler(scale, backend, tile, tile_pad, pre_pad):
     """Initializes the Real-ESRGAN upsampler."""
+    if backend == "mlx":
+        return initialize_mlx_upsampler(scale, tile, tile_pad, pre_pad)
     base_model_dir = os.path.join(os.path.dirname(__file__), "models")
     if scale == 4:
         model_path = os.path.join(base_model_dir, "RealESRGAN_x4plus.pth")
@@ -96,14 +157,17 @@ def initialize_upsampler(scale):
         return None
 
     print(f"Initializing Real-ESRGAN model for {scale}x upscaling...")
+    use_half = torch.cuda.is_available()
+    if not use_half:
+        print("CUDA not available; using full precision on CPU.")
     upsampler = RealESRGANer(
         scale=scale,
         model_path=model_path,
         model=model,
-        tile=0,
-        tile_pad=10,
-        pre_pad=0,
-        half=True,
+        tile=tile,
+        tile_pad=tile_pad,
+        pre_pad=pre_pad,
+        half=use_half,
         gpu_id=0
     )
     return upsampler
@@ -128,7 +192,7 @@ def upscale_image(input_path, output_path, upsampler, target_resolution):
         print(f"Error upscaling image {input_path}: {e}")
 
 
-def upscale_video(input_path, output_path, upsampler, target_resolution):
+def upscale_video(input_path, output_path, upsampler, target_resolution, background):
     """
     Upscales a video using Real-ESRGAN.
     """
@@ -159,14 +223,20 @@ def upscale_video(input_path, output_path, upsampler, target_resolution):
         try:
             # Extract frames
             subprocess.run(
-                ["ffmpeg", "-i", input_path, "-q:v", "1", "-pix_fmt", "rgb24", f"{frames_dir}/frame_%06d.png"],
+                _maybe_nice(
+                    ["ffmpeg", "-i", input_path, "-q:v", "1", "-pix_fmt", "rgb24", f"{frames_dir}/frame_%06d.png"],
+                    background,
+                ),
                 check=True, capture_output=True, text=True
             )
             if has_audio:
                 print("Extracting audio...")
                 # Extract audio
                 subprocess.run(
-                    ["ffmpeg", "-i", input_path, "-vn", "-acodec", "copy", audio_path],
+                    _maybe_nice(
+                        ["ffmpeg", "-i", input_path, "-vn", "-acodec", "copy", audio_path],
+                        background,
+                    ),
                     check=True, capture_output=True, text=True
                 )
         except subprocess.CalledProcessError as e:
@@ -213,7 +283,7 @@ def upscale_video(input_path, output_path, upsampler, target_resolution):
                 "-pix_fmt", "yuv420p",
                 output_path,
             ])
-            subprocess.run(reassemble_command, check=True, capture_output=True, text=True)
+            subprocess.run(_maybe_nice(reassemble_command, background), check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as e:
             print("Error during ffmpeg reassembly:")
             print(e.stderr)
@@ -245,7 +315,7 @@ def process_file(input_file, output_file, args, upsampler):
     input_ext = os.path.splitext(input_file)[1].lower()
 
     if input_ext in video_extensions:
-        upscale_video(input_file, output_file, upsampler, target_resolution)
+        upscale_video(input_file, output_file, upsampler, target_resolution, args.background)
     elif input_ext in image_extensions:
         upscale_image(input_file, output_file, upsampler, target_resolution)
     else:
@@ -257,8 +327,20 @@ def main():
     parser.add_argument("output_path", help="Path to save the output file or directory.")
     parser.add_argument("--scale", type=float, help="Upscaling factor (e.g., 1.5, 2.0). Mutually exclusive with --target-resolution.")
     parser.add_argument("--target-resolution", type=str, help="Target resolution (e.g., 1080p, 4k). Mutually exclusive with --scale.")
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "pytorch", "mlx"],
+        default="auto",
+        help="Inference backend to use. 'mlx' enables Apple Silicon GPU acceleration.",
+    )
+    parser.add_argument("--tile", type=int, default=0, help="Tile size for processing large images.")
+    parser.add_argument("--tile-pad", type=int, default=10, help="Tile padding to reduce seams.")
+    parser.add_argument("--pre-pad", type=int, default=0, help="Pre-pad input to reduce border artifacts.")
+    parser.add_argument("--background", action="store_true", help="Lower process priority for better system responsiveness.")
     
     args = parser.parse_args()
+    if args.background:
+        lower_process_priority()
 
     if args.scale and args.target_resolution:
         print("Error: Please provide either --scale or --target-resolution, not both.")
@@ -305,7 +387,13 @@ def main():
             exit()
 
 
-    upsampler = initialize_upsampler(model_scale)
+    backend = args.backend
+    if backend == "auto":
+        base_model_dir = os.path.join(os.path.dirname(__file__), "models")
+        has_mlx_model = os.path.exists(os.path.join(base_model_dir, f"RealESRGAN_x{model_scale}plus.npz"))
+        backend = "mlx" if _mlx_available() and has_mlx_model else "pytorch"
+
+    upsampler = initialize_upsampler(model_scale, backend, args.tile, args.tile_pad, args.pre_pad)
     if upsampler is None:
         exit()
 

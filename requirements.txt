@@ -1,6 +1,6 @@
 basicsr
 realesrgan
 opencv-python
-torch
-numpy
-torchvision
+numpy<2
+torch==2.0.1
+torchvision==0.15.2

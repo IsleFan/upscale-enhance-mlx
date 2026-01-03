@@ -34,9 +34,15 @@ A native macOS app with a user-friendly interface is available on the Mac App St
    ```bash
    pip install -r requirements.txt
    ```
+   Note: BasicSR currently requires `numpy<2` and `torchvision<0.16`, so the requirements file pins compatible versions.
+   For Apple Silicon MLX acceleration, install:
+   ```bash
+   pip install -r requirements-mlx.txt
+   ```
 
 3. **Download the pre-trained models:**
    Download the `RealESRGAN_x4plus.pth` and `RealESRGAN_x2plus.pth` models and place them in the `models` directory. You can find the models in the original Real-ESRGAN repository or other trusted sources.
+   For MLX, place `RealESRGAN_x4plus.npz` and `RealESRGAN_x2plus.npz` in the same `models` directory.
 
 ## Usage
 
@@ -56,6 +62,20 @@ python super_resolution.py path/to/your/input.mp4 path/to/your/output.mp4 --targ
 python super_resolution.py path/to/your/image.jpg path/to/your/output.jpg --scale 2
 ```
 
+**Example (Use Apple Silicon MLX backend):**
+
+```bash
+python super_resolution.py path/to/your/image.jpg path/to/your/output.jpg --scale 4 --backend mlx
+```
+If you hit GPU memory errors on Apple Silicon, add tiling:
+```bash
+python super_resolution.py path/to/your/image.jpg path/to/your/output.jpg --scale 4 --backend mlx --tile 256 --tile-pad 10
+```
+To lower the process priority (run in the background):
+```bash
+python super_resolution.py path/to/your/image.jpg path/to/your/output.jpg --scale 4 --background
+```
+
 ### Upscaling a Directory
 
 You can also process all files in a directory by providing the input and output directory paths.
@@ -69,7 +89,12 @@ python super_resolution.py path/to/your/input_directory path/to/your/output_dire
 - `input_path`: Path to the input video, image, or directory.
 - `output_path`: Path to the output file or directory.
 - `--scale`: The upscaling factor (e.g., 1.5, 2.0). Mutually exclusive with `--target-resolution`.
-- `--target-resolution`: The target resolution (e.g., 1080p, 2k, 4k, 5k). Mutually exclusive with `--scale`.
+- `--target-resolution`: The target resolution (e.g., 1080p, 2k, 4k, 5k, 8k). Mutually exclusive with `--scale`.
+- `--backend`: Inference backend (`auto`, `pytorch`, `mlx`). `auto` uses MLX when available.
+- `--tile`: Tile size for large images to reduce memory usage.
+- `--tile-pad`: Tile padding to reduce seams.
+- `--pre-pad`: Pre-pad input to reduce border artifacts.
+- `--background`: Lower process priority to reduce system impact.
 
 ## Model Conversion
 
